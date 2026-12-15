@@ -12,7 +12,7 @@ fun main() {
         engine = engine,
         config = NetworkConfig(
             delay = 100,
-            lossProbability = 0.5
+            maxExtraDelay = 400
         ),
         seed = 42L
     )
@@ -24,7 +24,9 @@ fun main() {
     }
 
     repeat(10) { i ->
-        network.send(server, "Packet ${i + 1}")
+        println("${engine.currentTime} ms: Sending Packet $i")
+
+        network.send(server, "Packet $i")
     }
 
     engine.run()
