@@ -1,33 +1,47 @@
 package com.blackbox.simulation
 
 import com.blackbox.simulation.engine.SimulationEngine
-import com.blackbox.simulation.network.NetworkConfig
-import com.blackbox.simulation.network.NetworkEndpoint
-import com.blackbox.simulation.network.VirtualNetwork
+import com.blackbox.simulation.logging.SimulationLogger
+import com.blackbox.simulation.network.*
 
 fun main() {
+
     val engine = SimulationEngine()
+    val logger = SimulationLogger(engine)
 
     val network = VirtualNetwork<String>(
         engine = engine,
         config = NetworkConfig(
             delay = 100,
-            maxExtraDelay = 400
+            duplicationProbability = 1.0,
+            duplicationDelay = 50
         ),
-        seed = 42L
+        seed = 42L,
+        logger = logger
     )
 
     val server = object : NetworkEndpoint<String> {
         override fun receive(data: String) {
-            println("${engine.currentTime} ms: Received $data")
+            // Пока ничего не делаем
         }
     }
 
-    repeat(10) { i ->
-        println("${engine.currentTime} ms: Sending Packet $i")
+    network.send(server, "Hello")
 
-        network.send(server, "Packet $i")
-    }
+    network.updateConfig(
+        NetworkConfig(lossProbability = 1.0)
+    )
+
+    network.send(server, "World")
 
     engine.run()
+
+    logger.getLogs().forEach { entry ->
+        println(
+            "${entry.timestamp} ms | " +
+                    "${entry.type} | " +
+                    "Packet ${entry.packetId} | " +
+                    "Duplicate: ${entry.isDuplicate}"
+        )
+    }
 }
