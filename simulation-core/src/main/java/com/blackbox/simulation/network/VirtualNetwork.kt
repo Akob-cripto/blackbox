@@ -8,19 +8,31 @@ class VirtualNetwork<T>(
     private var config: NetworkConfig = NetworkConfig(),
     seed: Long = 0L
 ) {
-
     private val random = Random(seed)
 
     fun send(
         receiver: NetworkEndpoint<T>,
         data: T
     ) {
-        if (random.nextDouble() < config.lossProbability) {
+        val settings = config
+
+        if (random.nextDouble() < settings.lossProbability) {
             return
         }
 
-        engine.schedule(config.delay) {
+        engine.schedule(settings.delay) {
             receiver.receive(data)
+        }
+
+        if (random.nextDouble() < settings.duplicationProbability) {
+            engine.schedule(
+                Math.addExact(
+                    settings.delay,
+                    settings.duplicationDelay
+                )
+            ) {
+                receiver.receive(data)
+            }
         }
     }
 
