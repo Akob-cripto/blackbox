@@ -20,8 +20,8 @@ class TcpEndpointTest {
             logger = logger
         )
 
-        val client = TcpEndpoint(network, 100u)
-        val server = TcpEndpoint(network, 500u)
+        val client = TcpEndpoint(engine, network, 100u)
+        val server = TcpEndpoint(engine, network, 500u)
 
         server.listen(client)
         client.connect(server)
@@ -41,6 +41,14 @@ class TcpEndpointTest {
 
         engine.step()
 
+        println("Client state: ${client.state}")
+        println("Server state: ${server.state}")
+        println("Time: ${engine.currentTime}")
+
+        logger.getLogs().forEach {
+            println(it)
+        }
+
         assertEquals(TcpState.ESTABLISHED, server.state)
         assertEquals(300L, engine.currentTime)
 
@@ -49,6 +57,165 @@ class TcpEndpointTest {
 
         assertEquals(501u, client.rcvNxt)
         assertEquals(101u, server.rcvNxt)
+
+        assertFalse(engine.hasEvents())
+    }
+
+    @Test
+    fun `connection is established after SYN loss`() {
+        val engine = SimulationEngine()
+        val logger = SimulationLogger(engine)
+
+        val network = VirtualNetwork<TcpSegment>(
+            engine = engine,
+            config = NetworkConfig(
+                delay = 100L,
+                lossProbability = 1.0
+            ),
+            logger = logger
+        )
+
+        val client = TcpEndpoint(engine, network, 100u)
+        val server = TcpEndpoint(engine, network, 500u)
+
+        server.listen(client)
+        client.connect(server)
+
+        // Первый SYN гарантированно потерян.
+
+        assertEquals(TcpState.SYN_SENT, client.state)
+        assertEquals(TcpState.LISTEN, server.state)
+
+        network.updateConfig(
+            NetworkConfig(
+                delay = 100L,
+                lossProbability = 0.0
+            )
+        )
+
+        engine.run()
+
+        assertEquals(TcpState.ESTABLISHED, client.state)
+        assertEquals(TcpState.ESTABLISHED, server.state)
+
+        assertEquals(1300L, engine.currentTime)
+        assertFalse(engine.hasEvents())
+    }
+
+    @Test
+    fun `connection is established after SYN ACK loss`() {
+        val engine = SimulationEngine()
+        val logger = SimulationLogger(engine)
+
+        val network = VirtualNetwork<TcpSegment>(
+            engine = engine,
+            config = NetworkConfig(delay = 100L),
+            logger = logger
+        )
+
+        val client = TcpEndpoint(engine, network, 100u)
+        val server = TcpEndpoint(engine, network, 500u)
+
+        server.listen(client)
+        client.connect(server)
+
+        // SYN уже отправлен.
+        // Следующий отправленный сегмент будет потерян.
+        network.updateConfig(
+            NetworkConfig(lossProbability = 1.0)
+        )
+
+        engine.step()
+
+        assertEquals(TcpState.SYN_RECEIVED, server.state)
+        assertEquals(TcpState.SYN_SENT, client.state)
+
+        network.updateConfig(NetworkConfig())
+
+        engine.run()
+
+        assertEquals(TcpState.ESTABLISHED, client.state)
+        assertEquals(TcpState.ESTABLISHED, server.state)
+        assertFalse(engine.hasEvents())
+    }
+
+    @Test
+    fun `connection is established after final ACK loss`() {
+        val engine = SimulationEngine()
+        val logger = SimulationLogger(engine)
+
+        val network = VirtualNetwork<TcpSegment>(
+            engine = engine,
+            config = NetworkConfig(delay = 100L),
+            logger = logger
+        )
+
+        val client = TcpEndpoint(engine, network, 100u)
+        val server = TcpEndpoint(engine, network, 500u)
+
+        server.listen(client)
+        client.connect(server)
+
+        engine.step()
+
+        // SYN + ACK уже отправлен.
+        // Финальный ACK будет потерян.
+        network.updateConfig(
+            NetworkConfig(lossProbability = 1.0)
+        )
+
+        engine.step()
+
+        assertEquals(TcpState.ESTABLISHED, client.state)
+        assertEquals(TcpState.SYN_RECEIVED, server.state)
+
+        network.updateConfig(NetworkConfig())
+
+        engine.run()
+
+        assertEquals(TcpState.ESTABLISHED, client.state)
+        assertEquals(TcpState.ESTABLISHED, server.state)
+        assertFalse(engine.hasEvents())
+    }
+
+    @Test
+    fun `connection closes after retransmission limit`() {
+        val engine = SimulationEngine()
+        val logger = SimulationLogger(engine)
+
+        val network = VirtualNetwork<TcpSegment>(
+            engine = engine,
+            config = NetworkConfig(lossProbability = 1.0),
+            logger = logger
+        )
+
+        val client = TcpEndpoint(
+            engine = engine,
+            network = network,
+            initialSequenceNumber = 100u,
+            initialRto = 1000L,
+            maxRetransmissions = 2
+        )
+
+        val server = TcpEndpoint(engine, network, 500u)
+
+        server.listen(client)
+        client.connect(server)
+
+        engine.step()
+
+        assertEquals(1000L, engine.currentTime)
+        assertEquals(TcpState.SYN_SENT, client.state)
+
+        engine.step()
+
+        assertEquals(3000L, engine.currentTime)
+        assertEquals(TcpState.SYN_SENT, client.state)
+
+        engine.step()
+
+        assertEquals(7000L, engine.currentTime)
+        assertEquals(TcpState.CLOSED, client.state)
 
         assertFalse(engine.hasEvents())
     }

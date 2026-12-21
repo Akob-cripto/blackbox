@@ -2,6 +2,7 @@ package com.blackbox.simulation.engine
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SimulationEngineTest {
@@ -92,5 +93,23 @@ class SimulationEngineTest {
         assertEquals(10, counter)
         assertEquals(900L, engine.currentTime)
         assertFalse(engine.hasEvents())
+    }
+
+    @Test
+    fun `cancelled event is not executed`() {
+        val engine = SimulationEngine()
+        var executed = false
+
+        val event = engine.schedule(1000L) {
+            executed = true
+        }
+
+        assertTrue(engine.cancel(event))
+
+        engine.run()
+
+        assertFalse(executed)
+        assertFalse(engine.hasEvents())
+        assertEquals(0L, engine.currentTime)
     }
 }

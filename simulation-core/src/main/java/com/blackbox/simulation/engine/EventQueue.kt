@@ -32,4 +32,8 @@ class EventQueue {
     fun size(): Int {
         return queue.size
     }
+
+    fun remove(event: SimulationEvent): Boolean {
+        return queue.removeIf { it === event }
+    }
 }

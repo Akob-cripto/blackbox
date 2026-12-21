@@ -10,10 +10,11 @@ class SimulationEngine {
     val currentTime: Long
         get() = clock.currentTime
 
-    fun schedule(delay: Long, action: () -> Unit) {
-        require(delay >= 0) {
-            "Delay cannot be negative"
-        }
+    fun schedule(
+        delay: Long,
+        action: () -> Unit
+    ): SimulationEvent {
+        require(delay >= 0)
 
         val event = SimulationEvent(
             id = nextEventId++,
@@ -22,6 +23,8 @@ class SimulationEngine {
         )
 
         eventQueue.add(event)
+
+        return event
     }
 
     fun step(): Boolean {
@@ -48,5 +51,9 @@ class SimulationEngine {
         eventQueue.clear()
         clock.reset()
         nextEventId = 0L
+    }
+
+    fun cancel(event: SimulationEvent): Boolean {
+        return eventQueue.remove(event)
     }
 }
