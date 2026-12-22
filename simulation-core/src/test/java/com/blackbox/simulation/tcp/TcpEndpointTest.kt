@@ -457,6 +457,44 @@ class TcpEndpointTest {
 
         assertFalse(pair.engine.hasEvents())
     }
+
+    @Test
+    fun `receiver reassembles out of order segments`() {
+        val pair = ConnectedPair(maxSegmentSize = 3)
+
+        pair.network.updateConfig(
+            NetworkConfig(lossProbability = 1.0)
+        )
+
+        pair.client.sendData("ABC".encodeToByteArray())
+
+        pair.network.updateConfig(NetworkConfig())
+
+        pair.client.sendData("DEF".encodeToByteArray())
+
+        // DEF доставляется раньше ABC.
+        pair.engine.step()
+
+        assertEquals(3, pair.server.reassemblyBufferSize)
+        assertEquals(0, pair.server.receiveBufferSize)
+        assertEquals(101u, pair.server.rcvNxt)
+
+        pair.engine.run()
+
+        assertEquals(
+            "ABCDEF",
+            pair.server.getReceivedData().decodeToString()
+        )
+
+        assertEquals(0, pair.server.reassemblyBufferSize)
+        assertEquals(6, pair.server.receiveBufferSize)
+        assertEquals(0, pair.client.unacknowledgedSegmentCount)
+        assertEquals(107u, pair.client.sndUna)
+
+        assertEquals(1500L, pair.engine.currentTime)
+
+        assertFalse(pair.engine.hasEvents())
+    }
 }
 
 private class ConnectedPair(

@@ -16,6 +16,16 @@ class TcpEndpoint(
     private val maxSegmentSize: Int = 1024
 ) : NetworkEndpoint<TcpSegment> {
 
+    private val reassemblyBuffer =
+        ReassemblyBuffer(receiveWindow)
+
+    val reassemblyBufferSize: Int
+        get() = reassemblyBuffer.size
+
+    val receiveMemoryUsed: Int
+        get() = receiveBuffer.size +
+                reassemblyBuffer.size
+
     private val sendBuffer = TcpBuffer(sendBufferCapacity)
 
     private val receiveBuffer = TcpBuffer(receiveWindow)
@@ -307,14 +317,26 @@ class TcpEndpoint(
 
     private fun handleData(segment: TcpSegment) {
 
-        if (
-            segment.sequenceNumber == rcvNxt &&
-            segment.payloadSize <= receiveBuffer.freeSpace
-        ) {
-            val accepted = receiveBuffer.append(segment.payload)
+        reassemblyBuffer.insert(
+            sequenceNumber = segment.sequenceNumber,
+            data = segment.payload,
+            expectedSequence = rcvNxt,
+            windowSize = advertisedWindow
+        )
 
-            rcvNxt += accepted.toUInt()
-        }
+        val contiguousData = reassemblyBuffer.drain(
+            expectedSequence = rcvNxt,
+            maxBytes = receiveBuffer.freeSpace
+        )
+
+        val accepted = receiveBuffer.append(
+            contiguousData
+        )
+
+        check(accepted == contiguousData.size)
+        check(receiveMemoryUsed <= receiveWindow)
+
+        rcvNxt += accepted.toUInt()
 
         sendAck()
     }
