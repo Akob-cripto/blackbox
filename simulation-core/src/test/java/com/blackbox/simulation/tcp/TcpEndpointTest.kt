@@ -289,7 +289,7 @@ class TcpEndpointTest {
     }
 
     @Test
-    fun `next segment waits for acknowledgment`() {
+    fun `buffered data is transmitted automatically`() {
         val pair = ConnectedPair()
 
         assertEquals(
@@ -298,16 +298,11 @@ class TcpEndpointTest {
         )
 
         assertEquals(
-            0,
-            pair.client.sendData("World".encodeToByteArray())
-        )
-
-        pair.engine.run()
-
-        assertEquals(
             5,
             pair.client.sendData("World".encodeToByteArray())
         )
+
+        assertEquals(10, pair.client.sendBufferSize)
 
         pair.engine.run()
 
@@ -315,6 +310,63 @@ class TcpEndpointTest {
             "HelloWorld",
             pair.server.getReceivedData().decodeToString()
         )
+
+        assertEquals(0, pair.client.sendBufferSize)
+        assertEquals(10, pair.server.receiveBufferSize)
+    }
+
+    @Test
+    fun `transmission resumes after receive buffer is read`() {
+        val engine = SimulationEngine()
+        val logger = SimulationLogger(engine)
+
+        val network = VirtualNetwork<TcpSegment>(
+            engine = engine,
+            config = NetworkConfig(delay = 100L),
+            logger = logger
+        )
+
+        val client = TcpEndpoint(engine, network, 100u)
+
+        val server = TcpEndpoint(
+            engine = engine,
+            network = network,
+            initialSequenceNumber = 500u,
+            receiveWindow = 4
+        )
+
+        server.listen(client)
+        client.connect(server)
+
+        engine.run()
+
+        client.sendData("HelloWorld".encodeToByteArray())
+
+        engine.run()
+
+        assertEquals(4, server.receiveBufferSize)
+        assertEquals(6, client.sendBufferSize)
+
+        assertEquals(
+            "Hell",
+            server.readData(4).decodeToString()
+        )
+
+        engine.run()
+
+        assertEquals(
+            "oWor",
+            server.readData(4).decodeToString()
+        )
+
+        engine.run()
+
+        assertEquals(
+            "ld",
+            server.getReceivedData().decodeToString()
+        )
+
+        assertEquals(0, client.sendBufferSize)
     }
 }
 

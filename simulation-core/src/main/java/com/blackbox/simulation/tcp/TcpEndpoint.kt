@@ -4,7 +4,6 @@ import com.blackbox.simulation.engine.SimulationEngine
 import com.blackbox.simulation.engine.SimulationEvent
 import com.blackbox.simulation.network.NetworkEndpoint
 import com.blackbox.simulation.network.VirtualNetwork
-import java.io.ByteArrayOutputStream
 
 class TcpEndpoint(
     private val engine: SimulationEngine,
@@ -12,12 +11,25 @@ class TcpEndpoint(
     private val initialSequenceNumber: UInt,
     private val receiveWindow: Int = 4096,
     private val initialRto: Long = 1000L,
-    private val maxRetransmissions: Int = 5
+    private val maxRetransmissions: Int = 5,
+    private val sendBufferCapacity: Int = 8192,
+    private val maxSegmentSize: Int = 1024
 ) : NetworkEndpoint<TcpSegment> {
 
-    private val receivedData = ByteArrayOutputStream()
+    private val sendBuffer = TcpBuffer(sendBufferCapacity)
 
-    private var peerWindow = 0
+    private val receiveBuffer = TcpBuffer(receiveWindow)
+
+    val sendBufferSize: Int
+        get() = sendBuffer.size
+
+    val receiveBufferSize: Int
+        get() = receiveBuffer.size
+
+    private var peerWindowRightEdge = 0u
+
+    private val advertisedWindow: Int
+        get() = receiveBuffer.freeSpace
 
     private var pendingSegment: TcpSegment? = null
 
@@ -45,6 +57,8 @@ class TcpEndpoint(
         require(receiveWindow in 0..65535)
         require(initialRto in 1L..60_000L)
         require(maxRetransmissions >= 0)
+        require(sendBufferCapacity > 0)
+        require(maxSegmentSize in 1..65535)
     }
 
     fun listen(peer: TcpEndpoint) {
@@ -62,7 +76,7 @@ class TcpEndpoint(
         val segment = TcpSegment(
             sequenceNumber = sndNxt,
             syn = true,
-            windowSize = receiveWindow
+            windowSize = advertisedWindow
         )
 
         sndNxt += segment.sequenceLength
@@ -87,7 +101,6 @@ class TcpEndpoint(
             segment.payloadSize != 0
         ) return
 
-        peerWindow = segment.windowSize
 
         rcvNxt = segment.sequenceNumber + 1u
 
@@ -96,7 +109,7 @@ class TcpEndpoint(
             acknowledgmentNumber = rcvNxt,
             syn = true,
             ack = true,
-            windowSize = receiveWindow
+            windowSize = advertisedWindow
         )
 
         sndNxt += response.sequenceLength
@@ -113,7 +126,9 @@ class TcpEndpoint(
 
         if (segment.acknowledgmentNumber != sndNxt) return
 
-        peerWindow = segment.windowSize
+        peerWindowRightEdge =
+            segment.acknowledgmentNumber +
+                    segment.windowSize.toUInt()
 
         sndUna = segment.acknowledgmentNumber
         rcvNxt = segment.sequenceNumber + 1u
@@ -132,6 +147,10 @@ class TcpEndpoint(
 
         if (segment.acknowledgmentNumber != sndNxt) return
         if (segment.sequenceNumber != rcvNxt) return
+
+        peerWindowRightEdge =
+            segment.acknowledgmentNumber +
+                    segment.windowSize.toUInt()
 
         sndUna = segment.acknowledgmentNumber
 
@@ -203,7 +222,6 @@ class TcpEndpoint(
             return
         }
 
-        // Повторный SYN + ACK
         if (segment.syn) {
             if (
                 segment.payloadSize == 0 &&
@@ -219,18 +237,36 @@ class TcpEndpoint(
 
         handleAcknowledgment(segment)
 
-        // Обработка пользовательских данных
         if (segment.payloadSize > 0) {
             handleData(segment)
         }
+
+        trySendNext()
     }
 
     private fun handleAcknowledgment(segment: TcpSegment) {
-        if (
-            pendingSegment != null &&
-            segment.acknowledgmentNumber == sndNxt
-        ) {
-            sndUna = segment.acknowledgmentNumber
+        val ackNumber = segment.acknowledgmentNumber
+
+        if (ackNumber != sndUna &&
+            ackNumber != sndNxt
+        ) return
+
+        val newRightEdge =
+            ackNumber + segment.windowSize.toUInt()
+
+        val distance =
+            newRightEdge - peerWindowRightEdge
+
+        if (distance < 0x80000000u) {
+            peerWindowRightEdge = newRightEdge
+        }
+
+        val pending = pendingSegment
+
+        if (pending != null && ackNumber == sndNxt) {
+            sendBuffer.discard(pending.payloadSize)
+
+            sndUna = ackNumber
 
             clearRetransmission()
         }
@@ -240,46 +276,73 @@ class TcpEndpoint(
 
         if (
             segment.sequenceNumber == rcvNxt &&
-            segment.payloadSize <= receiveWindow
+            segment.payloadSize <= receiveBuffer.freeSpace
         ) {
-            receivedData.write(segment.payload)
+            val accepted = receiveBuffer.append(segment.payload)
 
-            rcvNxt += segment.payloadSize.toUInt()
+            rcvNxt += accepted.toUInt()
         }
 
         sendAck()
     }
 
 
+    fun readData(maxBytes: Int): ByteArray {
+        val data = receiveBuffer.read(maxBytes)
+
+        if (data.isNotEmpty() &&
+            state == TcpState.ESTABLISHED
+        ) {
+            sendAck()
+        }
+
+        return data
+    }
+
     fun getReceivedData(): ByteArray {
-        return receivedData.toByteArray()
+        return receiveBuffer.peek(receiveBuffer.size)
     }
 
     fun sendData(data: ByteArray): Int {
         check(state == TcpState.ESTABLISHED)
 
-        if (pendingSegment != null) return 0
+        val accepted = sendBuffer.append(data)
 
-        val acceptedBytes = minOf(
-            data.size,
-            peerWindow
+        trySendNext()
+
+        return accepted
+    }
+
+    private fun trySendNext() {
+        if (state != TcpState.ESTABLISHED) return
+
+        if (pendingSegment != null) return
+
+        if (sendBuffer.size == 0) return
+
+        val availableWindow = peerWindowRightEdge - sndNxt
+
+        if (availableWindow == 0u ||
+            availableWindow > 65535u
+        ) return
+
+        val count = minOf(
+            sendBuffer.size,
+            availableWindow.toInt(),
+            maxSegmentSize
         )
-
-        if (acceptedBytes == 0) return 0
 
         val segment = TcpSegment(
             sequenceNumber = sndNxt,
             acknowledgmentNumber = rcvNxt,
             ack = true,
-            windowSize = receiveWindow,
-            payload = data.copyOf(acceptedBytes)
+            windowSize = advertisedWindow,
+            payload = sendBuffer.peek(count)
         )
 
         sndNxt += segment.sequenceLength
 
         sendReliably(segment)
-
-        return acceptedBytes
     }
 
     private fun sendAck() {
@@ -288,7 +351,7 @@ class TcpEndpoint(
                 sequenceNumber = sndNxt,
                 acknowledgmentNumber = rcvNxt,
                 ack = true,
-                windowSize = receiveWindow
+                windowSize = advertisedWindow
             )
         )
     }
