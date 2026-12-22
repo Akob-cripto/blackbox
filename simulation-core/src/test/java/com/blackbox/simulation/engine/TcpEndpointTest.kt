@@ -219,4 +219,122 @@ class TcpEndpointTest {
 
         assertFalse(engine.hasEvents())
     }
+
+    @Test
+    fun `data is transmitted successfully`() {
+        val pair = ConnectedPair()
+
+        val data = "Hello".encodeToByteArray()
+
+        assertEquals(5, pair.client.sendData(data))
+
+        pair.engine.run()
+
+        assertArrayEquals(data, pair.server.getReceivedData())
+
+        assertEquals(106u, pair.client.sndNxt)
+        assertEquals(106u, pair.client.sndUna)
+        assertEquals(106u, pair.server.rcvNxt)
+
+        assertFalse(pair.engine.hasEvents())
+    }
+
+    @Test
+    fun `lost data segment is retransmitted`() {
+        val pair = ConnectedPair()
+
+        pair.network.updateConfig(
+            NetworkConfig(lossProbability = 1.0)
+        )
+
+        val data = "Hello".encodeToByteArray()
+
+        pair.client.sendData(data)
+
+        pair.network.updateConfig(NetworkConfig())
+
+        pair.engine.run()
+
+        assertArrayEquals(data, pair.server.getReceivedData())
+        assertEquals(106u, pair.client.sndUna)
+        assertEquals(1500L, pair.engine.currentTime)
+
+        assertFalse(pair.engine.hasEvents())
+    }
+
+    @Test
+    fun `lost ACK does not cause duplicate data`() {
+        val pair = ConnectedPair()
+
+        val data = "Hello".encodeToByteArray()
+
+        pair.client.sendData(data)
+
+        pair.network.updateConfig(
+            NetworkConfig(lossProbability = 1.0)
+        )
+
+        pair.engine.step()
+
+        pair.network.updateConfig(NetworkConfig())
+
+        pair.engine.run()
+
+        assertArrayEquals(data, pair.server.getReceivedData())
+
+        assertEquals(106u, pair.client.sndUna)
+        assertEquals(106u, pair.server.rcvNxt)
+
+        assertFalse(pair.engine.hasEvents())
+    }
+
+    @Test
+    fun `next segment waits for acknowledgment`() {
+        val pair = ConnectedPair()
+
+        assertEquals(
+            5,
+            pair.client.sendData("Hello".encodeToByteArray())
+        )
+
+        assertEquals(
+            0,
+            pair.client.sendData("World".encodeToByteArray())
+        )
+
+        pair.engine.run()
+
+        assertEquals(
+            5,
+            pair.client.sendData("World".encodeToByteArray())
+        )
+
+        pair.engine.run()
+
+        assertEquals(
+            "HelloWorld",
+            pair.server.getReceivedData().decodeToString()
+        )
+    }
+}
+
+private class ConnectedPair {
+    val engine = SimulationEngine()
+    val logger = SimulationLogger(engine)
+
+    val network = VirtualNetwork<TcpSegment>(
+        engine = engine,
+        config = NetworkConfig(delay = 100L),
+        logger = logger
+    )
+
+    val client = TcpEndpoint(engine, network, 100u)
+    val server = TcpEndpoint(engine, network, 500u)
+
+    init {
+        server.listen(client)
+        client.connect(server)
+
+        engine.run()
+    }
 }

@@ -4,6 +4,7 @@ import com.blackbox.simulation.engine.SimulationEngine
 import com.blackbox.simulation.engine.SimulationEvent
 import com.blackbox.simulation.network.NetworkEndpoint
 import com.blackbox.simulation.network.VirtualNetwork
+import java.io.ByteArrayOutputStream
 
 class TcpEndpoint(
     private val engine: SimulationEngine,
@@ -13,6 +14,10 @@ class TcpEndpoint(
     private val initialRto: Long = 1000L,
     private val maxRetransmissions: Int = 5
 ) : NetworkEndpoint<TcpSegment> {
+
+    private val receivedData = ByteArrayOutputStream()
+
+    private var peerWindow = 0
 
     private var pendingSegment: TcpSegment? = null
 
@@ -82,6 +87,8 @@ class TcpEndpoint(
             segment.payloadSize != 0
         ) return
 
+        peerWindow = segment.windowSize
+
         rcvNxt = segment.sequenceNumber + 1u
 
         val response = TcpSegment(
@@ -106,6 +113,8 @@ class TcpEndpoint(
 
         if (segment.acknowledgmentNumber != sndNxt) return
 
+        peerWindow = segment.windowSize
+
         sndUna = segment.acknowledgmentNumber
         rcvNxt = segment.sequenceNumber + 1u
 
@@ -113,20 +122,12 @@ class TcpEndpoint(
 
         state = TcpState.ESTABLISHED
 
-        send(
-            TcpSegment(
-                sequenceNumber = sndNxt,
-                acknowledgmentNumber = rcvNxt,
-                ack = true,
-                windowSize = receiveWindow
-            )
-        )
+        sendAck()
     }
 
     private fun handleSynReceived(segment: TcpSegment) {
         if (!segment.ack || segment.syn ||
-            segment.rst || segment.fin ||
-            segment.payloadSize != 0
+            segment.rst || segment.fin
         ) return
 
         if (segment.acknowledgmentNumber != sndNxt) return
@@ -134,9 +135,13 @@ class TcpEndpoint(
 
         sndUna = segment.acknowledgmentNumber
 
-        clearRetransmission() // Отменяем таймер SYN + ACK
+        clearRetransmission()
 
         state = TcpState.ESTABLISHED
+
+        if (segment.payloadSize > 0) {
+            handleData(segment)
+        }
     }
 
     private fun send(segment: TcpSegment) {
@@ -193,23 +198,98 @@ class TcpEndpoint(
     }
 
     private fun handleEstablished(segment: TcpSegment) {
-        if (
-            segment.syn &&
-            segment.ack &&
-            !segment.fin &&
-            !segment.rst &&
-            segment.payloadSize == 0 &&
-            segment.sequenceNumber + 1u == rcvNxt &&
-            segment.acknowledgmentNumber == sndUna
-        ) {
-            send(
-                TcpSegment(
-                    sequenceNumber = sndNxt,
-                    acknowledgmentNumber = rcvNxt,
-                    ack = true,
-                    windowSize = receiveWindow
-                )
-            )
+
+        if (segment.rst || segment.fin || !segment.ack) {
+            return
         }
+
+        // Повторный SYN + ACK
+        if (segment.syn) {
+            if (
+                segment.payloadSize == 0 &&
+                segment.sequenceNumber + 1u == rcvNxt &&
+                segment.acknowledgmentNumber ==
+                initialSequenceNumber + 1u
+            ) {
+                sendAck()
+            }
+
+            return
+        }
+
+        handleAcknowledgment(segment)
+
+        // Обработка пользовательских данных
+        if (segment.payloadSize > 0) {
+            handleData(segment)
+        }
+    }
+
+    private fun handleAcknowledgment(segment: TcpSegment) {
+        if (
+            pendingSegment != null &&
+            segment.acknowledgmentNumber == sndNxt
+        ) {
+            sndUna = segment.acknowledgmentNumber
+
+            clearRetransmission()
+        }
+    }
+
+    private fun handleData(segment: TcpSegment) {
+
+        if (
+            segment.sequenceNumber == rcvNxt &&
+            segment.payloadSize <= receiveWindow
+        ) {
+            receivedData.write(segment.payload)
+
+            rcvNxt += segment.payloadSize.toUInt()
+        }
+
+        sendAck()
+    }
+
+
+    fun getReceivedData(): ByteArray {
+        return receivedData.toByteArray()
+    }
+
+    fun sendData(data: ByteArray): Int {
+        check(state == TcpState.ESTABLISHED)
+
+        if (pendingSegment != null) return 0
+
+        val acceptedBytes = minOf(
+            data.size,
+            peerWindow
+        )
+
+        if (acceptedBytes == 0) return 0
+
+        val segment = TcpSegment(
+            sequenceNumber = sndNxt,
+            acknowledgmentNumber = rcvNxt,
+            ack = true,
+            windowSize = receiveWindow,
+            payload = data.copyOf(acceptedBytes)
+        )
+
+        sndNxt += segment.sequenceLength
+
+        sendReliably(segment)
+
+        return acceptedBytes
+    }
+
+    private fun sendAck() {
+        send(
+            TcpSegment(
+                sequenceNumber = sndNxt,
+                acknowledgmentNumber = rcvNxt,
+                ack = true,
+                windowSize = receiveWindow
+            )
+        )
     }
 }
