@@ -18,6 +18,9 @@ class SimulationController(
         seed
     )
 
+    val nextEventTime: Long?
+        get() = session.engine.nextEventTime
+
     private var started = false
 
     fun connect() {

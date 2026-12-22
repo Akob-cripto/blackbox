@@ -2,6 +2,9 @@ package com.blackbox.simulation.engine
 
 class SimulationEngine {
 
+    val nextEventTime: Long?
+        get() = eventQueue.peek()?.scheduledTime
+
     private val clock = VirtualClock()
     private val eventQueue = EventQueue()
 
