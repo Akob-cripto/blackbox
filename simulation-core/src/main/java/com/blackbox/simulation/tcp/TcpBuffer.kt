@@ -24,13 +24,17 @@ class TcpBuffer(val capacity: Int) {
         return accepted
     }
 
-    fun peek(maxBytes: Int): ByteArray {
+    fun peek(maxBytes: Int, offset: Int = 0): ByteArray {
         require(maxBytes >= 0)
+        require(offset in 0..size)
 
-        val count = minOf(maxBytes, size)
+        val count = minOf(
+            maxBytes,
+            size - offset
+        )
 
         return ByteArray(count) {
-            bytes[it]
+            bytes[offset + it]
         }
     }
 

@@ -368,9 +368,100 @@ class TcpEndpointTest {
 
         assertEquals(0, client.sendBufferSize)
     }
+
+    @Test
+    fun `multiple segments are sent before acknowledgment`() {
+        val pair = ConnectedPair(maxSegmentSize = 3)
+
+        pair.client.sendData("HelloWorld".encodeToByteArray())
+
+        assertEquals(4, pair.client.unacknowledgedSegmentCount)
+
+        assertEquals(101u, pair.client.sndUna)
+        assertEquals(111u, pair.client.sndNxt)
+
+        assertEquals(10, pair.client.sendBufferSize)
+
+        pair.engine.run()
+
+        assertEquals(
+            "HelloWorld",
+            pair.server.getReceivedData().decodeToString()
+        )
+
+        assertEquals(0, pair.client.unacknowledgedSegmentCount)
+        assertEquals(0, pair.client.sendBufferSize)
+        assertEquals(111u, pair.client.sndUna)
+
+        assertEquals(500L, pair.engine.currentTime)
+
+        assertFalse(pair.engine.hasEvents())
+    }
+
+    @Test
+    fun `cumulative ACK recovers from earlier ACK loss`() {
+        val pair = ConnectedPair(maxSegmentSize = 3)
+
+        pair.client.sendData("HelloWorld".encodeToByteArray())
+
+        pair.network.updateConfig(
+            NetworkConfig(lossProbability = 1.0)
+        )
+
+        // Доставляется первый сегмент,
+        // но его ACK теряется.
+        pair.engine.step()
+
+        pair.network.updateConfig(NetworkConfig())
+
+        pair.engine.run()
+
+        assertEquals(
+            "HelloWorld",
+            pair.server.getReceivedData().decodeToString()
+        )
+
+        assertEquals(111u, pair.client.sndUna)
+        assertEquals(0, pair.client.sendBufferSize)
+        assertEquals(0, pair.client.unacknowledgedSegmentCount)
+
+        // Повторная передача не потребовалась.
+        assertEquals(500L, pair.engine.currentTime)
+    }
+
+    @Test
+    fun `oldest lost segment is retransmitted`() {
+        val pair = ConnectedPair(maxSegmentSize = 3)
+
+        pair.network.updateConfig(
+            NetworkConfig(lossProbability = 1.0)
+        )
+
+        pair.client.sendData("abc".encodeToByteArray())
+
+        pair.network.updateConfig(NetworkConfig())
+
+        pair.client.sendData("def".encodeToByteArray())
+
+        assertEquals(2, pair.client.unacknowledgedSegmentCount)
+
+        pair.engine.run()
+
+        assertEquals(
+            "abcdef",
+            pair.server.getReceivedData().decodeToString()
+        )
+
+        assertEquals(0, pair.client.sendBufferSize)
+        assertEquals(0, pair.client.unacknowledgedSegmentCount)
+
+        assertFalse(pair.engine.hasEvents())
+    }
 }
 
-private class ConnectedPair {
+private class ConnectedPair(
+    maxSegmentSize: Int = 1024
+)  {
     val engine = SimulationEngine()
     val logger = SimulationLogger(engine)
 
@@ -380,7 +471,12 @@ private class ConnectedPair {
         logger = logger
     )
 
-    val client = TcpEndpoint(engine, network, 100u)
+    val client = TcpEndpoint(
+        engine = engine,
+        network = network,
+        initialSequenceNumber = 100u,
+        maxSegmentSize = maxSegmentSize
+    )
     val server = TcpEndpoint(engine, network, 500u)
 
     init {

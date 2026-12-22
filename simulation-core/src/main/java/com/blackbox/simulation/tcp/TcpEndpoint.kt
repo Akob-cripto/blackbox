@@ -31,7 +31,11 @@ class TcpEndpoint(
     private val advertisedWindow: Int
         get() = receiveBuffer.freeSpace
 
-    private var pendingSegment: TcpSegment? = null
+    private val retransmissionQueue = RetransmissionQueue()
+
+    val unacknowledgedSegmentCount: Int
+        get() = retransmissionQueue.size
+
 
     private var timeoutEvent: SimulationEvent? = null
 
@@ -168,12 +172,10 @@ class TcpEndpoint(
     }
 
     private fun clearRetransmission() {
-        timeoutEvent?.let {
-            engine.cancel(it)
-        }
+        cancelTimeout()
 
-        timeoutEvent = null
-        pendingSegment = null
+        retransmissionQueue.clear()
+
         retransmissionCount = 0
         currentRto = initialRto
     }
@@ -181,7 +183,8 @@ class TcpEndpoint(
     private fun handleTimeout() {
         timeoutEvent = null
 
-        val segment = pendingSegment ?: return
+        val segment = retransmissionQueue.oldest()
+            ?: return
 
         if (retransmissionCount >= maxRetransmissions) {
             clearRetransmission()
@@ -202,18 +205,33 @@ class TcpEndpoint(
     }
 
     private fun scheduleTimeout() {
+        check(timeoutEvent == null)
+        check(!retransmissionQueue.isEmpty())
+
         timeoutEvent = engine.schedule(currentRto) {
             handleTimeout()
         }
     }
 
-    private fun sendReliably(segment: TcpSegment) {
-        check(pendingSegment == null)
+    private fun cancelTimeout() {
+        timeoutEvent?.let {
+            engine.cancel(it)
+        }
 
-        pendingSegment = segment
+        timeoutEvent = null
+    }
+
+    private fun sendReliably(segment: TcpSegment) {
+
+        val wasEmpty = retransmissionQueue.isEmpty()
+
+        retransmissionQueue.add(segment)
 
         send(segment)
-        scheduleTimeout()
+
+        if (wasEmpty) {
+            scheduleTimeout()
+        }
     }
 
     private fun handleEstablished(segment: TcpSegment) {
@@ -245,30 +263,45 @@ class TcpEndpoint(
     }
 
     private fun handleAcknowledgment(segment: TcpSegment) {
+
         val ackNumber = segment.acknowledgmentNumber
 
-        if (ackNumber != sndUna &&
-            ackNumber != sndNxt
+        if (!TcpSequenceNumber.isInClosedRange(
+                ackNumber,
+                sndUna,
+                sndNxt
+            )
         ) return
 
         val newRightEdge =
             ackNumber + segment.windowSize.toUInt()
 
-        val distance =
-            newRightEdge - peerWindowRightEdge
-
-        if (distance < 0x80000000u) {
+        if (TcpSequenceNumber.isBeforeOrEqual(
+                peerWindowRightEdge,
+                newRightEdge
+            )
+        ) {
             peerWindowRightEdge = newRightEdge
         }
 
-        val pending = pendingSegment
+        if (ackNumber == sndUna) return
 
-        if (pending != null && ackNumber == sndNxt) {
-            sendBuffer.discard(pending.payloadSize)
+        val result = checkNotNull(
+            retransmissionQueue.acknowledge(ackNumber)
+        )
 
-            sndUna = ackNumber
+        sendBuffer.discard(result.payloadBytes)
 
-            clearRetransmission()
+        sndUna = ackNumber
+
+        cancelTimeout()
+
+        retransmissionCount = 0
+
+        if (retransmissionQueue.isEmpty()) {
+            currentRto = initialRto
+        } else {
+            scheduleTimeout()
         }
     }
 
@@ -314,35 +347,54 @@ class TcpEndpoint(
     }
 
     private fun trySendNext() {
+
         if (state != TcpState.ESTABLISHED) return
 
-        if (pendingSegment != null) return
+        while (true) {
 
-        if (sendBuffer.size == 0) return
+            val bytesInFlight = TcpSequenceNumber.distance(
+                sndUna,
+                sndNxt
+            )
 
-        val availableWindow = peerWindowRightEdge - sndNxt
+            check(bytesInFlight <= sendBuffer.size.toUInt())
 
-        if (availableWindow == 0u ||
-            availableWindow > 65535u
-        ) return
+            val offset = bytesInFlight.toInt()
 
-        val count = minOf(
-            sendBuffer.size,
-            availableWindow.toInt(),
-            maxSegmentSize
-        )
+            val unsentBytes = sendBuffer.size - offset
 
-        val segment = TcpSegment(
-            sequenceNumber = sndNxt,
-            acknowledgmentNumber = rcvNxt,
-            ack = true,
-            windowSize = advertisedWindow,
-            payload = sendBuffer.peek(count)
-        )
+            if (unsentBytes == 0) return
 
-        sndNxt += segment.sequenceLength
+            val availableWindow = TcpSequenceNumber.distance(
+                sndNxt,
+                peerWindowRightEdge
+            )
 
-        sendReliably(segment)
+            if (availableWindow == 0u ||
+                availableWindow > 65535u
+            ) return
+
+            val count = minOf(
+                unsentBytes,
+                availableWindow.toInt(),
+                maxSegmentSize
+            )
+
+            val segment = TcpSegment(
+                sequenceNumber = sndNxt,
+                acknowledgmentNumber = rcvNxt,
+                ack = true,
+                windowSize = advertisedWindow,
+                payload = sendBuffer.peek(
+                    maxBytes = count,
+                    offset = offset
+                )
+            )
+
+            sndNxt += segment.sequenceLength
+
+            sendReliably(segment)
+        }
     }
 
     private fun sendAck() {
